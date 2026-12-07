@@ -8,8 +8,10 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:pdf/widgets.dart' as pw;
+import 'package:permission_handler/permission_handler.dart';
 import 'package:printing/printing.dart';
 import 'package:share_plus/share_plus.dart';
+import 'package:wakelock_plus/wakelock_plus.dart';
 
 void main() => runApp(const App());
 
@@ -28,18 +30,33 @@ class App extends StatelessWidget {
       );
 }
 
-const mediaTargets = [
-  'mp4', 'mkv', 'webm', 'avi', 'mov', 'gif',
-  'mp3', 'wav', 'flac', 'ogg', 'm4a', 'aac',
-  'png', 'jpg', 'webp', 'bmp',
-];
-const allTargets = [...mediaTargets, 'pdf'];
-const imageExts = ['png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif', 'tif', 'tiff'];
+// ---------------------------------------------------------------------------
+// Formatlar
+// ---------------------------------------------------------------------------
+const videoT = {'mp4', 'mkv', 'webm', 'avi', 'mov', 'flv', 'wmv', 'mpg', 'ts', 'gif'};
+const audioT = {'mp3', 'wav', 'flac', 'ogg', 'opus', 'm4a', 'aac', 'wma', 'aiff'};
+const imageT = {'png', 'jpg', 'webp', 'bmp', 'tiff', 'ico'};
+
+const groups = <String, List<String>>{
+  'Video': ['mp4', 'mkv', 'webm', 'avi', 'mov', 'flv', 'wmv', 'mpg', 'ts', 'gif'],
+  'Ses': ['mp3', 'wav', 'flac', 'ogg', 'opus', 'm4a', 'aac', 'wma', 'aiff'],
+  'Resim': ['png', 'jpg', 'webp', 'bmp', 'tiff', 'ico'],
+  'Belge / diğer': ['pdf', 'txt', 'gz', 'hex', 'b64'],
+};
+
+const imageExts = ['png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif', 'tif', 'tiff', 'ico'];
 const rawExts = [
   'cr2', 'cr3', 'crw', 'nef', 'nrw', 'arw', 'dng', 'orf', 'rw2', 'raf', 'pef', 'srw',
 ];
+const textExts = [
+  'txt', 'md', 'csv', 'tsv', 'json', 'xml', 'html', 'htm', 'log', 'ini',
+  'yaml', 'yml', 'srt', 'vtt', 'css', 'js', 'dart', 'py', 'java', 'c',
+  'cpp', 'h', 'sql', 'sh', 'bat', 'conf', 'cfg',
+];
 
-// ---- RAW (CR2/NEF/ARW/DNG...) gömülü JPEG önizleme çıkarıcı ----
+// ---------------------------------------------------------------------------
+// RAW (CR2/NEF/ARW/DNG...) gömülü JPEG önizleme çıkarıcı
+// ---------------------------------------------------------------------------
 int _rd(Uint8List b, int o, int n, bool le) {
   var v = 0;
   for (var i = 0; i < n; i++) {
@@ -145,164 +162,95 @@ Future<String> extractRawJpeg(String path, String outDir) async {
   return out;
 }
 
-class Home extends StatefulWidget {
-  const Home({super.key});
-  @override
-  State<Home> createState() => _HomeState();
+// ---------------------------------------------------------------------------
+// Yardımcılar
+// ---------------------------------------------------------------------------
+Future<String> uniquePath(String dir, String name) async {
+  var path = '$dir/$name';
+  if (!await File(path).exists()) return path;
+  final dot = name.lastIndexOf('.');
+  final b = dot > 0 ? name.substring(0, dot) : name;
+  final e = dot > 0 ? name.substring(dot) : '';
+  for (var i = 1;; i++) {
+    path = '$dir/${b}_$i$e';
+    if (!await File(path).exists()) return path;
+  }
 }
 
-class _HomeState extends State<Home> {
-  String? inputPath;
-  String target = 'mp4';
-  bool busy = false;
-  String status = 'Bir dosya seç, hedef formatı belirle.';
-  String? outputPath;
-  String _srcPath = '';
-  String _srcExt = '';
+Future<String> moveTo(String src, String dir) async {
+  await Directory(dir).create(recursive: true);
+  final dest = await uniquePath(dir, src.split('/').last);
+  await File(src).copy(dest);
+  await File(src).delete();
+  return dest;
+}
 
-  String get inName => inputPath == null ? '' : inputPath!.split('/').last;
-  String get inExt =>
-      inputPath == null ? '' : inputPath!.split('.').last.toLowerCase();
+String fmtSize(int b) {
+  if (b < 1024) return '$b B';
+  if (b < 1048576) return '${(b / 1024).toStringAsFixed(1)} KB';
+  if (b < 1073741824) return '${(b / 1048576).toStringAsFixed(1)} MB';
+  return '${(b / 1073741824).toStringAsFixed(2)} GB';
+}
 
-  Future<void> pick() async {
-    final r = await FilePicker.platform.pickFiles(withData: false);
-    if (r == null || r.files.single.path == null) return;
-    setState(() {
-      inputPath = r.files.single.path;
-      outputPath = null;
-      status = 'Seçildi: $inName';
-    });
+Future<void> gzipTo(String inp, String out) async {
+  final sink = File(out).openWrite();
+  await File(inp).openRead().transform(gzip.encoder).pipe(sink);
+}
+
+Future<void> base64To(String inp, String out) async {
+  final sink = File(out).openWrite();
+  await File(inp)
+      .openRead()
+      .transform(base64.encoder)
+      .transform(utf8.encoder)
+      .pipe(sink);
+}
+
+String _hexLine(List<int> c, int o) {
+  final hex = c.map((b) => b.toRadixString(16).padLeft(2, '0')).join(' ');
+  final asc = String.fromCharCodes(c.map((b) => b >= 32 && b < 127 ? b : 46));
+  return '${o.toRadixString(16).padLeft(8, '0')}  ${hex.padRight(47)}  |$asc|\n';
+}
+
+Future<void> hexDumpTo(String inp, String out) async {
+  final sink = File(out).openWrite();
+  final buf = <int>[];
+  var off = 0;
+  await for (final chunk in File(inp).openRead()) {
+    buf.addAll(chunk);
+    var i = 0;
+    final sb = StringBuffer();
+    while (buf.length - i >= 16) {
+      sb.write(_hexLine(buf.sublist(i, i + 16), off));
+      off += 16;
+      i += 16;
+    }
+    buf.removeRange(0, i);
+    sink.write(sb.toString());
   }
+  if (buf.isNotEmpty) sink.write(_hexLine(buf, off));
+  await sink.close();
+}
 
-  Future<void> convert() async {
-    if (inputPath == null) return;
-    setState(() {
-      busy = true;
-      outputPath = null;
-      status = 'Dönüştürülüyor… (büyük dosyalar zaman alabilir)';
-    });
+enum St { wait, run, done, err }
+
+class Item {
+  Item(this.path) {
     try {
-      final dir = await getTemporaryDirectory();
-      final base = inName.contains('.')
-          ? inName.substring(0, inName.lastIndexOf('.'))
-          : inName;
-      final out = '${dir.path}/$base.$target';
-      if (File(out).existsSync()) File(out).deleteSync();
+      size = File(path).lengthSync();
+    } catch (_) {}
+  }
+  final String path;
+  int size = 0;
+  St st = St.wait;
+  String? msg;
+  String? doneTarget;
+  bool saved = false;
+  List<String> outs = [];
 
-      _srcPath = inputPath!;
-      _srcExt = inExt;
-      if (rawExts.contains(inExt)) {
-        _srcPath = await extractRawJpeg(inputPath!, dir.path);
-        _srcExt = 'jpg';
-      }
-
-      if (target == 'pdf') {
-        await toPdf(out);
-      } else if (_srcExt == 'jpg' && rawExts.contains(inExt) && target == 'jpg') {
-        await File(_srcPath).copy(out); // kayıpsız, doğrudan önizleme
-      } else {
-        await ffmpeg(_srcPath, out);
-      }
-      setState(() {
-        outputPath = out;
-        status = 'Bitti ✓ $base.$target';
-      });
-    } catch (e) {
-      setState(() => status = 'Hata: $e');
-    } finally {
-      setState(() => busy = false);
-    }
+  String get name => path.split('/').last;
+  String get ext {
+    final i = name.lastIndexOf('.');
+    return i < 0 ? '' : name.substring(i + 1).toLowerCase();
   }
 
-  Future<void> ffmpeg(String input, String out) async {
-    var extra = '';
-    if (target == 'gif' && !imageExts.contains(_srcExt)) {
-      extra = '-vf "fps=12,scale=480:-1:flags=lanczos"';
-    }
-    final session =
-        await FFmpegKit.execute('-y -i "$input" $extra "$out"');
-    final rc = await session.getReturnCode();
-    if (!ReturnCode.isSuccess(rc)) {
-      final logs = await session.getAllLogsAsString();
-      final tail = (logs ?? '').split('\n').reversed.take(4).toList().reversed;
-      throw 'Bu dönüşüm desteklenmiyor olabilir.\n${tail.join('\n')}';
-    }
-  }
-
-  Future<void> toPdf(String out) async {
-    final doc = pw.Document();
-    if (imageExts.contains(_srcExt)) {
-      var img = _srcPath;
-      if (!['png', 'jpg', 'jpeg'].contains(_srcExt)) {
-        final tmp = '${(await getTemporaryDirectory()).path}/_tmp.png';
-        await ffmpeg(_srcPath, tmp);
-        img = tmp;
-      }
-      final bytes = File(img).readAsBytesSync();
-      doc.addPage(pw.Page(
-          build: (_) => pw.Center(child: pw.Image(pw.MemoryImage(bytes)))));
-    } else {
-      final content = utf8.decode(await File(inputPath!).readAsBytes(),
-          allowMalformed: true);
-      pw.Font? font;
-      try {
-        font = await PdfGoogleFonts.notoSansRegular();
-      } catch (_) {}
-      doc.addPage(pw.MultiPage(
-        build: (_) => [
-          pw.Text(content, style: pw.TextStyle(font: font, fontSize: 11)),
-        ],
-      ));
-    }
-    await File(out).writeAsBytes(await doc.save());
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(title: const Text('Dosya Dönüştürücü')),
-      body: Padding(
-        padding: const EdgeInsets.all(20),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            FilledButton.icon(
-              onPressed: busy ? null : pick,
-              icon: const Icon(Icons.folder_open),
-              label: const Text('Dosya seç'),
-            ),
-            const SizedBox(height: 20),
-            DropdownButtonFormField<String>(
-              value: target,
-              decoration: const InputDecoration(
-                  labelText: 'Hedef format', border: OutlineInputBorder()),
-              items: allTargets
-                  .map((t) => DropdownMenuItem(
-                      value: t, child: Text(t.toUpperCase())))
-                  .toList(),
-              onChanged: busy ? null : (v) => setState(() => target = v!),
-            ),
-            const SizedBox(height: 20),
-            FilledButton.tonalIcon(
-              onPressed: (busy || inputPath == null) ? null : convert,
-              icon: const Icon(Icons.transform),
-              label: const Text('Dönüştür'),
-            ),
-            const SizedBox(height: 24),
-            if (busy) const LinearProgressIndicator(),
-            const SizedBox(height: 12),
-            Text(status, textAlign: TextAlign.center),
-            const SizedBox(height: 12),
-            if (outputPath != null)
-              OutlinedButton.icon(
-                onPressed: () =>
-                    Share.shareXFiles([XFile(outputPath!)]),
-                icon: const Icon(Icons.save_alt),
-                label: const Text('Kaydet / Paylaş'),
-              ),
-          ],
-        ),
-      ),
-    );
-  }
-}
