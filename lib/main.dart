@@ -1,11 +1,15 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:ffmpeg_kit_flutter_new/ffmpeg_kit.dart';
+import 'package:ffmpeg_kit_flutter_new/ffmpeg_kit_config.dart';
+import 'package:ffmpeg_kit_flutter_new/ffprobe_kit.dart';
 import 'package:ffmpeg_kit_flutter_new/return_code.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:permission_handler/permission_handler.dart';
@@ -19,7 +23,7 @@ class App extends StatelessWidget {
   const App({super.key});
   @override
   Widget build(BuildContext context) => MaterialApp(
-        title: 'Dosya Dönüştürücü',
+        title: 'Nox',
         debugShowCheckedModeBanner: false,
         theme: ThemeData(colorSchemeSeed: Colors.indigo, useMaterial3: true),
         darkTheme: ThemeData(
@@ -192,18 +196,22 @@ String fmtSize(int b) {
   return '${(b / 1073741824).toStringAsFixed(2)} GB';
 }
 
-Future<void> gzipTo(String inp, String out) async {
+Future<void> gzipTo(Stream<List<int>> src, String out) async {
   final sink = File(out).openWrite();
-  await File(inp).openRead().transform(gzip.encoder).pipe(sink);
+  await src.transform(gzip.encoder).pipe(sink);
 }
 
-Future<void> base64To(String inp, String out) async {
+Future<void> base64To(Stream<List<int>> src, String out) async {
   final sink = File(out).openWrite();
-  await File(inp)
-      .openRead()
-      .transform(base64.encoder)
-      .transform(utf8.encoder)
-      .pipe(sink);
+  await src.transform(base64.encoder).transform(utf8.encoder).pipe(sink);
+}
+
+String fmtDur(Duration d) {
+  String two(int n) => n.toString().padLeft(2, '0');
+  final h = d.inHours;
+  final m = d.inMinutes % 60;
+  final s = d.inSeconds % 60;
+  return h > 0 ? '$h:${two(m)}:${two(s)}' : '${two(m)}:${two(s)}';
 }
 
 String _hexLine(List<int> c, int o) {
@@ -212,11 +220,11 @@ String _hexLine(List<int> c, int o) {
   return '${o.toRadixString(16).padLeft(8, '0')}  ${hex.padRight(47)}  |$asc|\n';
 }
 
-Future<void> hexDumpTo(String inp, String out) async {
+Future<void> hexDumpTo(Stream<List<int>> src, String out) async {
   final sink = File(out).openWrite();
   final buf = <int>[];
   var off = 0;
-  await for (final chunk in File(inp).openRead()) {
+  await for (final chunk in src) {
     buf.addAll(chunk);
     var i = 0;
     final sb = StringBuffer();
@@ -276,6 +284,144 @@ String outName(Item it, String t) {
 // ---------------------------------------------------------------------------
 // Ekran
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// İlerleme modeli, pencere ve logo
+// ---------------------------------------------------------------------------
+class Prog {
+  const Prog({
+    this.done = 0,
+    this.total = 0,
+    this.ok = 0,
+    this.fail = 0,
+    this.file = '',
+    this.fileFrac,
+    this.elapsed = Duration.zero,
+  });
+  final int done, total, ok, fail;
+  final String file;
+  final double? fileFrac;
+  final Duration elapsed;
+
+  double get overall => total == 0
+      ? 0.0
+      : ((done + (fileFrac ?? 0.0)) / total).clamp(0.0, 1.0).toDouble();
+
+  Duration? get eta {
+    final o = overall;
+    if (o < 0.02 || elapsed.inSeconds < 3) return null;
+    return Duration(seconds: (elapsed.inSeconds * (1 / o - 1)).round());
+  }
+}
+
+class ProgressDialog extends StatelessWidget {
+  const ProgressDialog({
+    super.key,
+    required this.prog,
+    required this.onStop,
+    required this.onHide,
+  });
+  final ValueNotifier<Prog> prog;
+  final VoidCallback onStop, onHide;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = Theme.of(context).textTheme;
+    return PopScope(
+      canPop: false,
+      child: ValueListenableBuilder<Prog>(
+        valueListenable: prog,
+        builder: (_, p, __) {
+          final eta = p.eta;
+          final cur = p.done >= p.total ? p.total : p.done + 1;
+          return AlertDialog(
+            title: const Text('Dönüştürülüyor'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('%${(p.overall * 100).round()}', style: t.headlineMedium),
+                const SizedBox(height: 8),
+                LinearProgressIndicator(value: p.overall, minHeight: 8),
+                const SizedBox(height: 16),
+                Text('Dosya $cur / ${p.total}', style: t.titleSmall),
+                const SizedBox(height: 4),
+                Text(p.file, maxLines: 2, overflow: TextOverflow.ellipsis),
+                if (p.fileFrac != null) ...[
+                  const SizedBox(height: 8),
+                  LinearProgressIndicator(value: p.fileFrac),
+                  const SizedBox(height: 2),
+                  Text('Bu dosya: %${(p.fileFrac! * 100).round()}',
+                      style: t.bodySmall),
+                ],
+                const SizedBox(height: 12),
+                Text(
+                    'Geçen: ${fmtDur(p.elapsed)}${eta != null ? '   •   Kalan ≈ ${fmtDur(eta)}' : ''}'),
+                const SizedBox(height: 4),
+                Text('Başarılı: ${p.ok}   Hata: ${p.fail}'),
+              ],
+            ),
+            actions: [
+              TextButton(
+                  onPressed: onHide, child: const Text('Arka plana al')),
+              FilledButton(onPressed: onStop, child: const Text('Durdur')),
+            ],
+          );
+        },
+      ),
+    );
+  }
+}
+
+class NoxLogo extends StatelessWidget {
+  const NoxLogo({super.key, this.size = 28});
+  final double size;
+  @override
+  Widget build(BuildContext context) => SizedBox(
+        width: size,
+        height: size,
+        child: CustomPaint(painter: _NoxPainter()),
+      );
+}
+
+class _NoxPainter extends CustomPainter {
+  @override
+  void paint(Canvas c, Size s) {
+    final rect = Offset.zero & s;
+    c.drawRRect(
+      RRect.fromRectAndRadius(rect, Radius.circular(s.width * 0.22)),
+      Paint()
+        ..shader = const LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [Color(0xFF0B1020), Color(0xFF4F46E5)],
+        ).createShader(rect),
+    );
+    double x(double v) => (((v - 512) * 1.3) + 512) / 1024 * s.width;
+    double y(double v) => (((v - 512) * 1.3) + 512) / 1024 * s.height;
+    final white = Paint()..color = Colors.white;
+    c.drawRect(Rect.fromLTRB(x(300), y(270), x(392), y(754)), white);
+    c.drawRect(Rect.fromLTRB(x(632), y(270), x(724), y(754)), white);
+    final diag = Path()
+      ..moveTo(x(300), y(270))
+      ..lineTo(x(404), y(270))
+      ..lineTo(x(724), y(754))
+      ..lineTo(x(620), y(754))
+      ..close();
+    c.drawPath(
+      diag,
+      Paint()
+        ..shader = const LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [Color(0xFF22D3EE), Color(0xFFA78BFA)],
+        ).createShader(rect),
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant CustomPainter old) => false;
+}
+
 class Home extends StatefulWidget {
   const Home({super.key});
   @override
@@ -294,6 +440,231 @@ class _HomeState extends State<Home> {
 
   pw.Font? _font;
   bool _fontTried = false;
+
+  // ---- ilerleme / bildirim durumu ----
+  final prog = ValueNotifier<Prog>(const Prog());
+  final waitMsg = ValueNotifier<String>('');
+  final Stopwatch sw = Stopwatch();
+  final Stopwatch waitSw = Stopwatch();
+  int okCount = 0, failCount = 0;
+  double? fileFrac;
+  double? _durMs;
+  int _lastPush = 0, _lastNotif = 0;
+  bool dlgOpen = false, waitOpen = false;
+  String waitBase = '';
+  Timer? waitTimer;
+  final FlutterLocalNotificationsPlugin _np = FlutterLocalNotificationsPlugin();
+  bool _npTried = false, _npReady = false;
+
+  @override
+  void initState() {
+    super.initState();
+    try {
+      FFmpegKitConfig.enableStatisticsCallback((stats) {
+        final dm = _durMs;
+        final num? t = stats.getTime();
+        if (dm == null || t == null || dm <= 0) return;
+        final f = t / dm;
+        setFrac(f < 0 ? 0.0 : (f > 1 ? 1.0 : f));
+      });
+    } catch (_) {}
+  }
+
+  @override
+  void dispose() {
+    waitTimer?.cancel();
+    prog.dispose();
+    waitMsg.dispose();
+    super.dispose();
+  }
+
+  void pushProg({bool force = false}) {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (!force && now - _lastPush < 250) return;
+    _lastPush = now;
+    prog.value = Prog(
+      done: doneCount,
+      total: total,
+      ok: okCount,
+      fail: failCount,
+      file: current,
+      fileFrac: fileFrac,
+      elapsed: sw.elapsed,
+    );
+    if (force || now - _lastNotif > 1000) {
+      _lastNotif = now;
+      notifUpdate(prog.value);
+    }
+  }
+
+  void setFrac(double? f) {
+    fileFrac = f;
+    pushProg();
+  }
+
+  Stream<List<int>> counted(String path, int size) {
+    var read = 0;
+    return File(path).openRead().map((c) {
+      read += c.length;
+      if (size > 0) setFrac(read / size);
+      return c;
+    });
+  }
+
+  // ---- bildirim ----
+  AndroidNotificationDetails _nd(int p, int max) => AndroidNotificationDetails(
+        'nox_progress',
+        'Dönüştürme ilerlemesi',
+        channelDescription: 'Dönüştürme sürerken ilerlemeyi gösterir',
+        importance: Importance.low,
+        priority: Priority.low,
+        showProgress: true,
+        maxProgress: max,
+        progress: p,
+        onlyAlertOnce: true,
+        ongoing: true,
+        autoCancel: false,
+      );
+
+  Future<void> initNotif() async {
+    if (_npTried) return;
+    _npTried = true;
+    try {
+      await _np.initialize(const InitializationSettings(
+          android: AndroidInitializationSettings('ic_notif')));
+      await _np
+          .resolvePlatformSpecificImplementation<
+              AndroidFlutterLocalNotificationsPlugin>()
+          ?.requestNotificationsPermission();
+      _npReady = true;
+    } catch (_) {}
+  }
+
+  Future<void> notifStart() async {
+    if (!_npReady) return;
+    try {
+      await _np
+          .resolvePlatformSpecificImplementation<
+              AndroidFlutterLocalNotificationsPlugin>()
+          ?.startForegroundService(
+            1,
+            'Nox • Dönüştürülüyor',
+            'Başlıyor…',
+            notificationDetails: _nd(0, 1000),
+            foregroundServiceTypes: {
+              AndroidServiceForegroundType.foregroundServiceTypeDataSync
+            },
+          );
+    } catch (_) {}
+  }
+
+  void notifUpdate(Prog p) {
+    if (!_npReady) return;
+    try {
+      _np
+          .show(
+            1,
+            'Nox • ${p.done} / ${p.total}  (%${(p.overall * 100).round()})',
+            p.file,
+            NotificationDetails(
+                android: _nd((p.overall * 1000).round(), 1000)),
+          )
+          .catchError((_) {});
+    } catch (_) {}
+  }
+
+  Future<void> notifEnd(int ok, int fail, bool cancelled) async {
+    if (!_npReady) return;
+    try {
+      await _np
+          .resolvePlatformSpecificImplementation<
+              AndroidFlutterLocalNotificationsPlugin>()
+          ?.stopForegroundService();
+      await _np.cancel(1);
+      await _np.show(
+        2,
+        cancelled ? 'Nox • Durduruldu' : 'Nox • Bitti',
+        '$ok dosya dönüştürüldü${fail > 0 ? ', $fail hata' : ''}',
+        const NotificationDetails(
+          android: AndroidNotificationDetails(
+            'nox_done',
+            'Tamamlandı',
+            channelDescription: 'Dönüştürme bitince haber verir',
+            importance: Importance.defaultImportance,
+            priority: Priority.defaultPriority,
+          ),
+        ),
+      );
+    } catch (_) {}
+  }
+
+  // ---- pencereler ----
+  void showProgress() {
+    if (dlgOpen || !mounted) return;
+    dlgOpen = true;
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => ProgressDialog(
+          prog: prog, onStop: stop, onHide: hideProgress),
+    ).then((_) => dlgOpen = false);
+  }
+
+  void hideProgress() {
+    if (!dlgOpen || !mounted) return;
+    dlgOpen = false;
+    Navigator.of(context, rootNavigator: true).pop();
+  }
+
+  void _updWait() {
+    waitMsg.value = '$waitBase\nGeçen süre: ${fmtDur(waitSw.elapsed)}';
+  }
+
+  void showWait(String base) {
+    if (!mounted) return;
+    waitBase = base;
+    if (!waitSw.isRunning) {
+      waitSw
+        ..reset()
+        ..start();
+    }
+    _updWait();
+    waitTimer?.cancel();
+    waitTimer = Timer.periodic(const Duration(seconds: 1), (_) => _updWait());
+    if (waitOpen) return;
+    waitOpen = true;
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => PopScope(
+        canPop: false,
+        child: AlertDialog(
+          content: Row(children: [
+            const SizedBox(
+                width: 28,
+                height: 28,
+                child: CircularProgressIndicator(strokeWidth: 3)),
+            const SizedBox(width: 20),
+            Expanded(
+              child: ValueListenableBuilder<String>(
+                valueListenable: waitMsg,
+                builder: (_, m, __) => Text(m),
+              ),
+            ),
+          ]),
+        ),
+      ),
+    );
+  }
+
+  void hideWait() {
+    waitTimer?.cancel();
+    waitTimer = null;
+    waitSw.stop();
+    if (!waitOpen || !mounted) return;
+    waitOpen = false;
+    Navigator.of(context, rootNavigator: true).pop();
+  }
 
   int get pending =>
       items.where((i) => i.st != St.done || i.doneTarget != target).length;
@@ -349,8 +720,19 @@ class _HomeState extends State<Home> {
   }
 
   Future<void> addFiles() async {
-    final r = await FilePicker.platform
-        .pickFiles(allowMultiple: true, withData: false);
+    final r = await FilePicker.platform.pickFiles(
+      allowMultiple: true,
+      withData: false,
+      onFileLoading: (s) {
+        if (s == FilePickerStatus.picking) {
+          showWait(
+              'Dosyalar uygulamaya hazırlanıyor…\nSayı çok ise birkaç dakika sürebilir.');
+        } else {
+          hideWait();
+        }
+      },
+    );
+    hideWait();
     if (r == null) return;
     addPaths(r.files.map((f) => f.path).whereType<String>());
     toast('${r.files.length} dosya eklendi');
@@ -361,15 +743,26 @@ class _HomeState extends State<Home> {
     final d = await FilePicker.platform.getDirectoryPath();
     if (d == null) return;
     final found = <String>[];
+    showWait('Klasör taranıyor…');
     try {
       await for (final e
           in Directory(d).list(recursive: true, followLinks: false)) {
-        if (e is File) found.add(e.path);
+        if (e is File) {
+          found.add(e.path);
+          if (found.length % 50 == 0) {
+            waitBase = 'Klasör taranıyor…\n${found.length} dosya bulundu';
+            _updWait();
+          }
+        }
       }
     } catch (e) {
       toast('Klasör tam okunamadı: $e');
     }
+    waitBase = '${found.length} dosya listeye ekleniyor…';
+    _updWait();
+    await Future<void>.delayed(const Duration(milliseconds: 50));
     addPaths(found);
+    hideWait();
     toast('${found.length} dosya eklendi');
   }
 
@@ -415,12 +808,23 @@ class _HomeState extends State<Home> {
         .toList();
     if (todo.isEmpty) return;
     if (saveDir != null) await ensureStorage();
+    await initNotif();
     setState(() {
       busy = true;
       cancel = false;
       doneCount = 0;
+      okCount = 0;
+      failCount = 0;
+      fileFrac = null;
+      current = '';
       total = todo.length;
     });
+    sw
+      ..reset()
+      ..start();
+    pushProg(force: true);
+    showProgress();
+    await notifStart();
     await WakelockPlus.enable();
     final work = await workDir();
     final tmp = await getTemporaryDirectory();
@@ -433,6 +837,8 @@ class _HomeState extends State<Home> {
         it.saved = false;
         current = it.name;
       });
+      fileFrac = null;
+      pushProg(force: true);
       try {
         var outs = await convertOne(it, work.path, tmp.path);
         var saved = false;
@@ -455,6 +861,7 @@ class _HomeState extends State<Home> {
           it.doneTarget = target;
           it.saved = saved;
           it.msg = note;
+          okCount++;
         });
       } catch (e) {
         setState(() {
@@ -463,17 +870,25 @@ class _HomeState extends State<Home> {
           } else {
             it.st = St.err;
             it.msg = '$e';
+            failCount++;
           }
         });
       }
       setState(() => doneCount++);
+      fileFrac = null;
+      pushProg(force: true);
     }
+    sw.stop();
     await WakelockPlus.disable();
+    hideProgress();
+    await notifEnd(okCount, failCount, cancel);
     setState(() {
       busy = false;
       current = '';
     });
-    toast(cancel ? 'Durduruldu.' : 'Bitti.');
+    toast(cancel
+        ? 'Durduruldu.'
+        : 'Bitti: $okCount başarılı${failCount > 0 ? ', $failCount hata' : ''}.');
   }
 
   void stop() {
@@ -493,13 +908,13 @@ class _HomeState extends State<Home> {
 
     switch (t) {
       case 'gz':
-        await gzipTo(it.path, out);
+        await gzipTo(counted(it.path, it.size), out);
         return [out];
       case 'hex':
-        await hexDumpTo(it.path, out);
+        await hexDumpTo(counted(it.path, it.size), out);
         return [out];
       case 'b64':
-        await base64To(it.path, out);
+        await base64To(counted(it.path, it.size), out);
         return [out];
       case 'txt':
         if (!textExts.contains(sx)) {
@@ -542,7 +957,17 @@ class _HomeState extends State<Home> {
       if (t == 'jpg') a.addAll(['-q:v', '2']);
     }
     a.add(out);
+    _durMs = null;
+    if (!imageExts.contains(sx)) {
+      try {
+        final ps = await FFprobeKit.getMediaInformation(src);
+        final info = await ps.getMediaInformation();
+        final d = double.tryParse(info?.getDuration() ?? '');
+        if (d != null && d > 0) _durMs = d * 1000;
+      } catch (_) {}
+    }
     final session = await FFmpegKit.executeWithArguments(a);
+    _durMs = null;
     final rc = await session.getReturnCode();
     if (!ReturnCode.isSuccess(rc)) {
       final logs = await session.getAllLogsAsString();
@@ -766,7 +1191,16 @@ class _HomeState extends State<Home> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Dosya Dönüştürücü'),
+        title: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const NoxLogo(size: 30),
+            const SizedBox(width: 10),
+            const Text('Nox',
+                style: TextStyle(
+                    fontWeight: FontWeight.w900, letterSpacing: 2)),
+          ],
+        ),
         actions: [
           IconButton(
             tooltip: 'Listeyi temizle',
@@ -787,11 +1221,25 @@ class _HomeState extends State<Home> {
             mainAxisSize: MainAxisSize.min,
             children: [
               if (busy) ...[
-                LinearProgressIndicator(
-                    value: total == 0 ? null : doneCount / total),
-                const SizedBox(height: 4),
-                Text('$doneCount / $total  •  $current',
-                    maxLines: 1, overflow: TextOverflow.ellipsis),
+                ValueListenableBuilder<Prog>(
+                  valueListenable: prog,
+                  builder: (_, p, __) => InkWell(
+                    onTap: showProgress,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        LinearProgressIndicator(
+                            value: p.total == 0 ? null : p.overall),
+                        const SizedBox(height: 4),
+                        Text(
+                          '${p.done} / ${p.total}  •  %${(p.overall * 100).round()}  •  ${p.file}  (detay için dokun)',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
                 const SizedBox(height: 8),
               ],
               Row(children: [
