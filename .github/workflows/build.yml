@@ -32,6 +32,20 @@ jobs:
           sed -i -E 's/minSdkVersion +(flutter\.minSdkVersion|[0-9]+)/minSdkVersion 24/' "$f"
           grep -n "minSdk" "$f"
 
+      - name: Tüm eklentileri compileSdk 36 ile derlemeye zorla
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/compilesdk.gradle <<'EOF'
+          allprojects {
+              afterEvaluate { p ->
+                  def ext = p.extensions.findByName('android')
+                  if (ext != null && p.plugins.hasPlugin('com.android.library')) {
+                      ext.compileSdk = 36
+                  }
+              }
+          }
+          EOF
+
       - run: flutter pub get
 
       - name: APK derle (cihaz mimarisine göre ayrı)
