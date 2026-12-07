@@ -32,6 +32,13 @@ jobs:
           sed -i -E 's/minSdkVersion +(flutter\.minSdkVersion|[0-9]+)/minSdkVersion 24/' "$f"
           grep -n "minSdk" "$f"
 
+      - name: Android izinlerini ekle (internet, tüm dosyalar)
+        run: |
+          m=android/app/src/main/AndroidManifest.xml
+          sed -i 's#<application#<uses-permission android:name="android.permission.INTERNET"/>\n    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"/>\n    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"/>\n    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"/>\n    <application#' "$m"
+          sed -i 's#<application#<application android:requestLegacyExternalStorage="true"#' "$m"
+          cat "$m"
+
       - name: Tüm eklentileri compileSdk 36 ile derlemeye zorla
         run: |
           mkdir -p ~/.gradle/init.d
