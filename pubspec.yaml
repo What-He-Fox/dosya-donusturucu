@@ -19,5 +19,8 @@ dependencies:
   flutter_local_notifications: ^19.0.0
   ffmpeg_kit_flutter_new: any
 
+dependency_overrides:
+  image: ">=4.5.0 <4.6.0"
+
 flutter:
   uses-material-design: true
