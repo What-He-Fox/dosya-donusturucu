@@ -19,6 +19,90 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 
 void main() => runApp(const App());
 
+/// JPEG veya TIFF/RAW (CR2, NEF...) dosyasındaki EXIF yönünü (1-8) okur.
+Future<int> exifOrientation(String path) async {
+  RandomAccessFile? f;
+  try {
+    f = await File(path).open();
+    final d = await f.read(131072);
+    if (d.length < 12) return 1;
+    int u16(int o, bool le) =>
+        le ? d[o] | (d[o + 1] << 8) : (d[o] << 8) | d[o + 1];
+    int u32(int o, bool le) => le
+        ? d[o] | (d[o + 1] << 8) | (d[o + 2] << 16) | (d[o + 3] << 24)
+        : (d[o] << 24) | (d[o + 1] << 16) | (d[o + 2] << 8) | d[o + 3];
+    int fromTiff(int t) {
+      if (t + 8 > d.length) return 1;
+      final le = d[t] == 0x49;
+      final ifd = t + u32(t + 4, le);
+      if (ifd + 2 > d.length) return 1;
+      final n = u16(ifd, le);
+      for (var i = 0; i < n; i++) {
+        final e = ifd + 2 + i * 12;
+        if (e + 12 > d.length) break;
+        if (u16(e, le) == 0x0112) {
+          final v = u16(e + 8, le);
+          return (v >= 1 && v <= 8) ? v : 1;
+        }
+      }
+      return 1;
+    }
+
+    if ((d[0] == 0x49 && d[1] == 0x49) || (d[0] == 0x4D && d[1] == 0x4D)) {
+      return fromTiff(0);
+    }
+    if (d[0] != 0xFF || d[1] != 0xD8) return 1;
+    var pos = 2;
+    while (pos + 4 <= d.length) {
+      if (d[pos] != 0xFF) break;
+      final m = d[pos + 1];
+      if (m == 0xFF) {
+        pos++;
+        continue;
+      }
+      if (m == 0xD8 || m == 0x01 || (m >= 0xD0 && m <= 0xD7)) {
+        pos += 2;
+        continue;
+      }
+      if (m == 0xDA || m == 0xD9) break;
+      final len = (d[pos + 2] << 8) | d[pos + 3];
+      if (m == 0xE1 &&
+          pos + 10 <= d.length &&
+          d[pos + 4] == 0x45 &&
+          d[pos + 5] == 0x78) {
+        return fromTiff(pos + 10);
+      }
+      pos += 2 + len;
+    }
+  } catch (_) {
+  } finally {
+    try {
+      await f?.close();
+    } catch (_) {}
+  }
+  return 1;
+}
+
+String _orientFilter(int o) {
+  switch (o) {
+    case 2:
+      return 'hflip';
+    case 3:
+      return 'transpose=2,transpose=2';
+    case 4:
+      return 'vflip';
+    case 5:
+      return 'transpose=0';
+    case 6:
+      return 'transpose=1';
+    case 7:
+      return 'transpose=3';
+    case 8:
+      return 'transpose=2';
+  }
+  return 'null';
+}
+
 class App extends StatelessWidget {
   const App({super.key});
   @override
@@ -942,20 +1026,30 @@ class _HomeState extends State<Home> {
   }
 
   Future<void> ffmpeg(String src, String sx, String out, String t) async {
-    final a = <String>['-y', '-i', src];
+    // Fotoğraf yan çıkmasın: EXIF yönünü kendimiz okuyup uygularız.
+    final ori = (imageExts.contains(sx) || rawExts.contains(sx))
+        ? await exifOrientation(src)
+        : 1;
+    final a = <String>['-y'];
+    if (ori > 1) a.add('-noautorotate');
+    a.addAll(['-i', src]);
+    final vf = <String>[];
+    if (ori > 1) vf.add(_orientFilter(ori));
     if (audioT.contains(t)) {
       a.add('-vn');
     } else if (t == 'gif') {
       if (!imageExts.contains(sx)) {
-        a.addAll(['-vf', 'fps=12,scale=480:-1:flags=lanczos']);
+        vf.add('fps=12,scale=480:-1:flags=lanczos');
       }
     } else if (imageT.contains(t)) {
       if (!imageExts.contains(sx)) a.addAll(['-frames:v', '1']);
       if (t == 'ico') {
-        a.addAll(['-vf', 'scale=256:256:force_original_aspect_ratio=decrease']);
+        vf.add('scale=256:256:force_original_aspect_ratio=decrease');
       }
       if (t == 'jpg') a.addAll(['-q:v', '2']);
     }
+    if (vf.isNotEmpty && !audioT.contains(t)) a.addAll(['-vf', vf.join(',')]);
+    if (ori > 1) a.addAll(['-map_metadata', '-1']);
     a.add(out);
     _durMs = null;
     if (!imageExts.contains(sx)) {
@@ -993,7 +1087,8 @@ class _HomeState extends State<Home> {
     final doc = pw.Document();
     if (imageExts.contains(sx)) {
       var img = src;
-      if (!['png', 'jpg', 'jpeg'].contains(sx)) {
+      if (!['png', 'jpg', 'jpeg'].contains(sx) ||
+          await exifOrientation(src) > 1) {
         img = '$tmp/_img.png';
         await ffmpeg(src, sx, img, 'png');
       }
